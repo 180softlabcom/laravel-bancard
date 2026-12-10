@@ -96,8 +96,9 @@ class HttpVersionTest extends TestCase
 
     public function test_si_curl_no_soporta_http2_usa_http11_en_vez_de_fallar(): void
     {
-        // Guzzle NO cae solo a 1.1: con HTTP/2 pedido y libcurl sin soporte, lanza
-        // ConnectException antes de enviar. El paquete lo detecta y usa 1.1.
+        // Guzzle NO cae solo a 1.1: con HTTP/2 pedido y libcurl sin soporte, falla antes de
+        // enviar (ConnectException en guzzle 7, RequestException en guzzle 8). El paquete lo
+        // detecta y usa 1.1.
         $this->fakeBancardOk();
         // El aviso sale una vez por proceso: se resetea para no depender del orden de los tests.
         (new \ReflectionProperty(BancardVPOSService::class, 'http2FallbackLogged'))->setValue(null, false);

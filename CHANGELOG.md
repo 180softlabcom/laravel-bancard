@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.3.2] - 2026-12-10
+
+### Changed
+- **Acepta Guzzle 8** (`guzzlehttp/guzzle: ^7.0 || ^8.0`). Un proyecto en Laravel 13 con guzzle 8 (por ejemplo, por el SDK de AWS) ya no tiene que bajar guzzle para instalar el paquete. Sin cambios en el código: el paquete solo atrapa `TransferException` (sigue siendo la raíz de todas las excepciones de guzzle 8, incluida la nueva `ResponseTransferException` de un corte a mitad de la respuesta) y, en el cobro, cualquier `\Throwable` sigue siendo resultado desconocido. La opción `version` (`'2.0'` / `'1.1'`) funciona igual.
+
+### Notes
+- Con guzzle 8, HTTP/2 pedido sin soporte en libcurl falla con `RequestException` (en la 7, `ConnectException`). El paquete lo sigue evitando con su chequeo de `curl_version()`.
+- CI: nueva fila Laravel 13 + Guzzle 8. Verificado localmente con guzzle 8.7.0 y Laravel 13.46: 77 tests en verde. Sin migraciones.
+
 ## [2.3.1] - 2026-09-29
 
 > Después de v2.3.0, el rollback de producción quedó como `unknown` (bien: ya no era un 500) porque **Cloudflare**, delante de `vpos.infonet.com.py`, respondía **403 en HTML** ("Sorry, you have been blocked"). Causa, medida en producción con una clave pública falsa (sin tocar pagos): Cloudflare bloquea los pedidos **HTTP/1.1** que salen con la huella TLS de **OpenSSL 3.0** (Ubuntu 22/24, Forge). Con **HTTP/2** pasan. El User-Agent no influye. Guzzle usa HTTP/1.1 por defecto.

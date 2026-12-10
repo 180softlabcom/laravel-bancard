@@ -20,6 +20,11 @@ jobs:
             testbench: '11.*'
             php: '8.3'
             name: 'Laravel 13'
+          - laravel: '13.*'
+            testbench: '11.*'
+            php: '8.3'
+            guzzle: '^8.0'
+            name: 'Laravel 13 + Guzzle 8'
 
     name: ${{ matrix.name }} (PHP ${{ matrix.php }})
 
@@ -35,6 +40,7 @@ jobs:
       - name: Instalar dependencias (fija la versión de Laravel/Testbench de la matriz)
         run: |
           composer require "laravel/framework:${{ matrix.laravel }}" "orchestra/testbench:${{ matrix.testbench }}" --no-interaction --no-update --dev
+          if [ -n "${{ matrix.guzzle }}" ]; then composer require "guzzlehttp/guzzle:${{ matrix.guzzle }}" --no-interaction --no-update; fi
           composer update --prefer-dist --no-interaction --with-all-dependencies
 
       - name: Tests
