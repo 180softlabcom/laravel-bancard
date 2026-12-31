@@ -1,5 +1,35 @@
 # Changelog
 
+## [2.4.0] - 2026-12-31
+
+> Problema de plata, visto en staging (ElektroKasa, 2026-12-30): en el cobro con tarjeta guardada, el paquete generaba el `shop_process_id` y no lo registraba en ningún lado hasta que Bancard respondía.
+
+### Fixed
+- **Un aviso que llega antes que la respuesta del cobro ya no se descarta** (modo `token`). El `alias_token` con que se valida se guardaba recién con la respuesta: el aviso se rechazaba como "invalid token", se acusaba 200 y Bancard no lo reenviaba.
+- **Un corte mientras se espera la respuesta ya no deja un cobro sin número.** El número queda guardado antes de enviar y se puede consultar con `getPaymentConfirmation()`.
+- **La respuesta del cobro ya no vuelve a `pending`** una transacción que el aviso había marcado `paid`.
+- El `alias_token` se lee de la conexión de escritura (con réplicas de lectura podía no estar todavía).
+- **PostgreSQL con ids que no son UUID:** `bancard_transactions.payable_id` es una columna `uuid`, así que la transacción de un `Payable` con id entero o compuesto nunca se guardaba (solo quedaba un aviso en el log). Ahora se guarda con `payable_id` en `null`. Vale también para `createSingleBuy()`.
+- Los logs de esas fallas ya no incluyen el SQL (traía el `alias_token`), y la causa de `BancardChargeNotSentException` tampoco.
+- Modo `requery`: una respuesta `"success"` sin resultado ya no despacha `PaymentFailed`; queda pendiente.
+
+### Added
+- `chargeWithToken()`, `chargeDefaultCard()` y `chargeBancardCard()` aceptan **`beforeSend`** (`Closure(string $shopProcessId): void`), último parámetro opcional: recibe el número antes de mandar el cobro. Si lanza, no se cobra.
+- **`BancardChargeNotSentException`** (hereda de `BancardException`, trae `shopProcessId`): el cobro no se mandó y no se cobró nada.
+
+### Changed
+- **Atrapá `BancardChargeNotSentException` antes que `\Throwable`.** Si tu código trata cualquier excepción del cobro como "pudo haberse cobrado", un cobro que nunca salió va a quedar trabado como indeterminado.
+- **`PaymentSucceeded`/`PaymentFailed` pueden despacharse antes de que `chargeWithToken()` devuelva.** El listener y el código que sigue al cobro tienen que acreditar de forma idempotente (README, sección 5).
+- **Si el cobro no se puede registrar, no se manda** (y su transacción queda `failed`). Antes esas fallas se logueaban y se cobraba igual. Afecta a quien tenga sin migrar `bancard_processed_callbacks` (o `bancard_transactions` con `persist_transactions=true`), o un `storeBancardPayment()` que lance.
+- **`storeBancardPayment()` se llama antes de mandar el cobro**, con `process_id` en `null`, y otra vez solo si Bancard pide 3DS, con el `process_id`. Un hook que **inserta** en vez de actualizar por `shop_process_id` duplicaría en 3DS.
+- Una clase que extienda `BancardVPOSService` y reemplace `chargeWithToken()`, o un modelo que reemplace `chargeDefaultCard()`/`chargeBancardCard()`, puede tener que sumar el parámetro nuevo.
+
+### Notes
+- Reemplazar `generateShopProcessId()` para enterarse del número sigue funcionando; `beforeSend` lo hace innecesario.
+- Cobrar dentro de una transacción de base de datos deja un aviso en el log: anula esta protección.
+- **Antes de desplegar**, comprobá que `bancard_processed_callbacks` esté migrada. Sin migraciones nuevas.
+- La suite corre también contra PostgreSQL en la CI.
+
 ## [2.3.2] - 2026-12-10
 
 ### Changed

@@ -5,6 +5,7 @@ namespace Softlab180\Bancard\Idempotency;
 use Illuminate\Support\Facades\Log;
 use Softlab180\Bancard\Contracts\BancardIdempotencyStore;
 use Softlab180\Bancard\Models\ProcessedCallback;
+use Softlab180\Bancard\Support\SafeError;
 
 /**
  * Store de idempotencia por defecto, respaldado por la tabla bancard_processed_callbacks.
@@ -62,7 +63,7 @@ class EloquentIdempotencyStore implements BancardIdempotencyStore
         } catch (\Throwable $e) {
             Log::warning('Bancard: no se pudo registrar el alias_token de idempotencia', [
                 'shop_process_id' => $shopProcessId,
-                'error' => $e->getMessage(),
+                'error' => SafeError::describe($e),
             ]);
         }
     }
@@ -74,7 +75,8 @@ class EloquentIdempotencyStore implements BancardIdempotencyStore
         }
 
         try {
-            $alias = ProcessedCallback::where('shop_process_id', $shopProcessId)->value('alias_token');
+            // useWritePdo: con réplicas de lectura, el alias recién guardado puede no estar todavía.
+            $alias = ProcessedCallback::query()->useWritePdo()->where('shop_process_id', $shopProcessId)->value('alias_token');
 
             return ($alias !== null && $alias !== '') ? (string) $alias : null;
         } catch (\Throwable $e) {

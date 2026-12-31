@@ -75,8 +75,10 @@ Registralo:
 ## Paso 2 — Persistí `shop_process_id → tenant` al iniciar
 
 Tu resolver necesita ese mapeo. Si ya guardás el `shop_process_id` en la orden (que pertenece a un
-comercio), ya está. `createSingleBuy()`/`chargeWithToken()` devuelven `shop_process_id` — guardalo
-al iniciar el pago.
+comercio), ya está. `createSingleBuy()` devuelve `shop_process_id` — guardalo al iniciar el pago. En
+`chargeWithToken()` guardalo **antes** de que salga el cobro, con `beforeSend` (v2.4.0) o en
+`storeBancardPayment()`: el aviso puede llegar antes que la respuesta y, si el mapeo no existe, se
+acusa 200 sin procesar.
 
 ## Paso 3 — Configurá
 

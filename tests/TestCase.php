@@ -15,7 +15,17 @@ class TestCase extends Orchestra
     protected function getEnvironmentSetUp($app): void
     {
         $app['config']->set('database.default', 'testing');
-        $app['config']->set('database.connections.testing', [
+        // Por defecto SQLite en memoria. Con BANCARD_TEST_PGSQL_PORT corre contra PostgreSQL, que
+        // es estricto con los tipos (SQLite no vio que payable_id es una columna uuid).
+        $app['config']->set('database.connections.testing', getenv('BANCARD_TEST_PGSQL_PORT') ? [
+            'driver' => 'pgsql',
+            'host' => '127.0.0.1',
+            'port' => getenv('BANCARD_TEST_PGSQL_PORT'),
+            'database' => 'bancard_test',
+            'username' => 'prueba',
+            'password' => 'prueba',
+            'prefix' => '',
+        ] : [
             'driver' => 'sqlite',
             'database' => ':memory:',
             'prefix' => '',

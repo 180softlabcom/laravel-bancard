@@ -8,7 +8,7 @@ use Softlab180\Bancard\Services\BancardVPOSService;
 
 /**
  * @method static array createSingleBuy(Payable $payable, ?string $description = null, ?string $returnUrl = null, ?string $cancelUrl = null)
- * @method static array chargeWithToken(Payable $payable, string $aliasToken, int $numberOfPayments = 1, ?string $description = null, ?string $returnUrl = null)
+ * @method static array chargeWithToken(Payable $payable, string $aliasToken, int $numberOfPayments = 1, ?string $description = null, ?string $returnUrl = null, ?\Closure $beforeSend = null)
  * @method static array initiateCardRegistration(int|string $userId, int $cardId, string $userPhone, string $userEmail, ?string $returnUrl = null)
  * @method static array getUserCards(int|string $userId)
  * @method static array deleteCard(int|string $userId, string $aliasToken)

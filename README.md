@@ -41,7 +41,7 @@ php artisan vendor:publish --tag=bancard-migrations   # opcional (ya se cargan a
 php artisan migrate
 ```
 
-> **Importante:** desde la v1.1.0 hay una tabla nueva, `bancard_transactions` (idempotencia + conciliación), y la **v1.2.6** le agrega la columna `alias_token` (necesaria para validar el webhook de charge). Corré `php artisan migrate` al actualizar. Si no querés persistencia, seteá `BANCARD_PERSIST_TRANSACTIONS=false` — pero tené en cuenta que **el webhook de charge (pago con token) requiere `persist_transactions=true`** para poder guardar/recuperar el `alias_token` con el que valida el token.
+> **Importante:** desde la v1.1.0 hay una tabla nueva, `bancard_transactions` (idempotencia + conciliación), y la **v1.2.6** le agrega la columna `alias_token` (necesaria para validar el webhook de charge). Corré `php artisan migrate` al actualizar. Si no querés persistencia, seteá `BANCARD_PERSIST_TRANSACTIONS=false`. **`bancard_processed_callbacks` (v2.1.0) hace falta para cobrar con tarjeta guardada** (salvo con `BANCARD_WEBHOOK_VERIFICATION=requery`): ahí queda el `alias_token` con que se valida el aviso, y desde la v2.4.0, si no se puede guardar, el cobro no se manda.
 
 ## Configuración
 
@@ -86,6 +86,7 @@ class Order extends Model implements Payable
     public function storeBancardPayment(array $data): void
     {
         // $data: shop_process_id, process_id, amount, currency
+        // Puede llamarse dos veces por operación (ver sección 5): actualizá, no insertes.
         $this->update(['bancard_process_id' => $data['shop_process_id']]);
     }
     public function markAsPaid(array $confirmationData): void { $this->update(['status' => 'paid']); }
@@ -174,6 +175,38 @@ $result = $user->chargeDefaultCard($order, numberOfPayments: 1, description: 'Pa
 $result = $user->chargeBancardCard($card, $order);
 ```
 
+**El cobro se registra antes de mandarlo** (v2.4.0). El aviso de Bancard puede llegar antes que su respuesta, y si el proceso se corta esperándola tiene que quedar un número con qué consultar. Antes de enviar, el paquete guarda el alias y (con `persist_transactions`) la transacción `pending`, y llama a `storeBancardPayment()` con `process_id` en `null`. Si Bancard pide 3DS, lo llama otra vez con el mismo `shop_process_id` y ya con el `process_id`.
+
+Si preferís guardar el número a tu manera, pasá `beforeSend` (también en `chargeWithToken()`):
+
+```php
+use Softlab180\Bancard\Exceptions\{BancardChargeNotSentException, BancardUnknownOutcomeException};
+
+try {
+    $result = $user->chargeDefaultCard($order, beforeSend: function (string $shopProcessId) use ($payment) {
+        $payment->update(['shop_process_id' => $shopProcessId]);
+    });
+} catch (BancardChargeNotSentException $e) {
+    // No se mandó: no se cobró nada. Cerrá como fallido el intento $e->shopProcessId
+    // (beforeSend pudo haberlo guardado) y se puede reintentar.
+} catch (BancardUnknownOutcomeException $e) {
+    // Se mandó y no se sabe si se cobró. NO reintentar: consultar con $e->shopProcessId.
+}
+```
+
+- Si algo de eso falla (la base, `beforeSend` o `storeBancardPayment()` lanzan), **el cobro no se manda** y se lanza `BancardChargeNotSentException`. Atrapala **antes** que un `catch (\Throwable)` que trate todo como "pudo haberse cobrado": si no, un cobro que nunca salió queda trabado. La causa va en `getPrevious()`; si es un error de la base, solo con su tipo y SQLSTATE (el mensaje original trae el `alias_token`).
+- **No cobres dentro de una transacción de base de datos.** Lo registrado no se ve desde el webhook hasta el commit, y si el proceso muere se deshace: se pierde justo lo que esto protege.
+- **El aviso puede procesarse antes de que `chargeWithToken()` devuelva**, en otro proceso. El listener y el código que sigue al cobro tienen que compartir una acreditación idempotente por `shop_process_id`:
+
+  ```php
+  DB::transaction(function () use ($order, $shopProcessId) {
+      $order = Order::whereKey($order->id)->lockForUpdate()->first(); // releé: el modelo en memoria es viejo
+      if ($order->isPaid()) { return; }                               // ya lo acreditó el otro camino
+      $order->payments()->create(['shop_process_id' => $shopProcessId, /* ... */]); // con índice único
+      $order->markAsPaid();
+  });
+  ```
+
 A diferencia del pago ocasional, el charge es una llamada servidor-a-servidor **sin iframe**. Si Bancard exige 3DS, `$result['requires_3ds'] === true` y devuelve `process_id` + `checkout_js_url`; **aquí sí** el frontend levanta un iframe de confirmación con **`Bancard.Charge3DS.createForm`** (este es el único flujo que usa `Charge3DS`):
 
 ```html
@@ -253,7 +286,7 @@ public function handle(PaymentFailed $event): void
 |---|---|---|
 | `rolled_back` | Bancard aceptó la reversa | Nada: el pago se anula |
 | `already_rolled_back` | `AlreadyRollbackedError`: ya había un pedido de reversa | **No** reembolsar a mano |
-| `rejected` | Bancard respondió `"status": "error"` — ver `bancard_key` | Según la clave: `TransactionAlreadyConfirmed` (ya cuponado) → pedir la anulación en el portal de comercios; `PaymentNotFoundError` → el cliente no pagó |
+| `rejected` | Bancard respondió `"status": "error"` — ver `bancard_key` | Según la clave: `TransactionAlreadyConfirmed` (ya cuponado) → pedir la anulación en el portal de comercios; `PaymentNotFoundError` → el cliente no pagó (salvo un charge recién enviado: puede estar en camino) |
 | `unknown` | No hubo respuesta confiable (cuerpo no JSON, timeout) — trae `http_status` y `raw_body` | **No es un rechazo**: verificá con `getPaymentConfirmation()` o en el portal antes de reembolsar |
 
 ```php
@@ -266,7 +299,7 @@ match ($res['outcome']) {
 };
 ```
 
-**Respuestas que no son JSON.** Si Bancard (o un proxy en el medio) responde una página de error HTML, un cuerpo vacío, o la conexión se corta, el resultado es **desconocido**, no un rechazo. `rollbackPayment()` y `getPaymentConfirmation()` lo devuelven con `outcome => 'unknown'`; el resto de las operaciones lanza **`BancardUnknownOutcomeException`** (hereda de `BancardException`), con `httpStatus`, `rawBody` y `shopProcessId`. En un **charge**, eso significa que el cobro pudo haberse hecho: **no reintentes**; conciliá con `getPaymentConfirmation($e->shopProcessId)` (el paquete igual registra la transacción y guarda el alias, así el webhook de ese cobro se valida si llega).
+**Respuestas que no son JSON.** Si Bancard (o un proxy en el medio) responde una página de error HTML, un cuerpo vacío, o la conexión se corta, el resultado es **desconocido**, no un rechazo. `rollbackPayment()` y `getPaymentConfirmation()` lo devuelven con `outcome => 'unknown'`; el resto de las operaciones lanza **`BancardUnknownOutcomeException`** (hereda de `BancardException`), con `httpStatus`, `rawBody` y `shopProcessId`. En un **charge**, eso significa que el cobro pudo haberse hecho: **no reintentes**; conciliá con `getPaymentConfirmation($e->shopProcessId)` (la transacción y el alias ya quedaron guardados antes de enviarlo, así el webhook de ese cobro se valida si llega).
 
 ## Idempotencia y conciliación
 
@@ -276,6 +309,8 @@ Con `persist_transactions` activo (default), el paquete registra cada operación
 - **Conciliar** pagos perdidos: si no llegó el webhook, consultá `getPaymentConfirmation()` (vPOS recomienda esperar ~10 min) o `rollbackPayment()`.
 
 > **`getPaymentConfirmation()` sirve para single_buy Y para charge (pago con token).** Bancard lo define como *operación común a ambos flujos* (`POST /single_buy/confirmations`, spec pág. 44 y 55) y **no existe un endpoint de confirmación específico para charge**. Si al conciliar un charge te da `BuyNotFound`, la causa casi siempre es un `shop_process_id` con **cero inicial** (Bancard lo devuelve como número y pierde el cero) — corregido en v1.2.6 (`generateShopProcessId()` nunca empieza con 0). No reenrutes la conciliación de charges a otro endpoint: no lo hay.
+
+> ⚠️ **"No encontrado" no siempre es "no se cobró".** Un charge en camino, que Bancard todavía no terminó de procesar, puede responder `PaymentNotFoundError`/`BuyNotFoundError` al consultarlo y cobrarse segundos después. No des por fallido (ni vuelvas a cobrar) un charge recién enviado por esa respuesta: esperá unos minutos y volvé a consultar.
 
 ## Webhooks
 
