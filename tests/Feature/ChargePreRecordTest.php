@@ -2,6 +2,8 @@
 
 namespace Softlab180\Bancard\Tests\Feature;
 
+use Illuminate\Database\DeadlockException;
+use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\DB;
@@ -339,6 +341,53 @@ class ChargePreRecordTest extends TestCase
         Http::fake(fn ($request) => Http::response($this->approved($request->data()['operation'])));
 
         $this->assertTrue($this->service()->chargeWithToken($this->payable(), self::ALIAS)['payment_completed']);
+    }
+
+    /** Los mensajes de la excepción y de todas sus causas: lo que escribe report($e). */
+    private function chain(?\Throwable $e): string
+    {
+        return $e === null ? '' : $e->getMessage()."\n".$this->chain($e->getPrevious());
+    }
+
+    public function test_la_causa_encadenada_no_lleva_el_sql_ni_el_alias(): void
+    {
+        // Quien haga report($e) escribe en su log la cadena entera de excepciones.
+        config(['bancard.persist_transactions' => true]);
+        Schema::table('bancard_transactions', fn ($table) => $table->dropColumn('alias_token'));
+
+        $e = $this->assertNotSent(fn () => $this->service()->chargeWithToken($this->payable(), self::ALIAS));
+
+        $this->assertStringContainsString('SQLSTATE', $e->getPrevious()->getMessage());
+        $this->assertStringNotContainsString(self::ALIAS, $this->chain($e));
+        $this->assertStringNotContainsStringIgnoringCase('insert into', $this->chain($e));
+    }
+
+    public function test_un_bloqueo_o_un_error_de_base_envuelto_tampoco_muestra_el_alias(): void
+    {
+        // Dentro de otra transacción, Laravel relanza el bloqueo como DeadlockException: no es una
+        // QueryException, pero copia su mensaje con el SQL.
+        config(['bancard.webhook.log_payloads' => false]); // el log de pedidos es otro camino
+        $pdo = new \PDOException('deadlock detected');
+        $query = new QueryException('testing', 'insert into t (alias_token) values (?)', [self::ALIAS], $pdo);
+        $this->assertStringContainsString(self::ALIAS, $query->getMessage());
+
+        foreach ([
+            new DeadlockException($query->getMessage(), 0, $query),
+            new \RuntimeException('Falló: '.$query->getMessage(), 0, $query),
+        ] as $boom) {
+            $logged = '';
+            Log::listen(function ($message) use (&$logged) {
+                $logged .= $message->message.json_encode($message->context);
+            });
+
+            $e = $this->assertNotSent(fn () => $this->service()->chargeWithToken(
+                $this->payable(), self::ALIAS, beforeSend: fn () => throw $boom
+            ));
+
+            $this->assertStringContainsString('error de base de datos', $logged);
+            $this->assertStringNotContainsString(self::ALIAS, $logged);
+            $this->assertStringNotContainsString(self::ALIAS, $this->chain($e));
+        }
     }
 
     public function test_ni_el_mensaje_ni_el_log_muestran_el_sql_ni_el_alias(): void

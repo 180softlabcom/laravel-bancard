@@ -10,7 +10,7 @@
 - **La respuesta del cobro ya no vuelve a `pending`** una transacción que el aviso había marcado `paid`.
 - El `alias_token` se lee de la conexión de escritura (con réplicas de lectura podía no estar todavía).
 - **PostgreSQL con ids que no son UUID:** `bancard_transactions.payable_id` es una columna `uuid`, así que la transacción de un `Payable` con id entero o compuesto nunca se guardaba (solo quedaba un aviso en el log). Ahora se guarda con `payable_id` en `null`. Vale también para `createSingleBuy()`.
-- Los logs de esas fallas ya no incluyen el SQL (traía el `alias_token`).
+- Los logs de esas fallas ya no incluyen el SQL (traía el `alias_token`), y la causa de `BancardChargeNotSentException` tampoco.
 - Modo `requery`: una respuesta `"success"` sin resultado ya no despacha `PaymentFailed`; queda pendiente.
 
 ### Added

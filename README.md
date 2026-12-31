@@ -194,7 +194,7 @@ try {
 }
 ```
 
-- Si algo de eso falla (la base, `beforeSend` o `storeBancardPayment()` lanzan), **el cobro no se manda** y se lanza `BancardChargeNotSentException`. Atrapala **antes** que un `catch (\Throwable)` que trate todo como "pudo haberse cobrado": si no, un cobro que nunca salió queda trabado. La causa va en `getPrevious()`.
+- Si algo de eso falla (la base, `beforeSend` o `storeBancardPayment()` lanzan), **el cobro no se manda** y se lanza `BancardChargeNotSentException`. Atrapala **antes** que un `catch (\Throwable)` que trate todo como "pudo haberse cobrado": si no, un cobro que nunca salió queda trabado. La causa va en `getPrevious()`; si es un error de la base, solo con su tipo y SQLSTATE (el mensaje original trae el `alias_token`).
 - **No cobres dentro de una transacción de base de datos.** Lo registrado no se ve desde el webhook hasta el commit, y si el proceso muere se deshace: se pierde justo lo que esto protege.
 - **El aviso puede procesarse antes de que `chargeWithToken()` devuelva**, en otro proceso. El listener y el código que sigue al cobro tienen que compartir una acreditación idempotente por `shop_process_id`:
 

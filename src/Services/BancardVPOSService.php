@@ -410,11 +410,11 @@ class BancardVPOSService
             }
 
             // Sin el detalle: hay consumidores que le muestran este mensaje al comprador. La
-            // causa va en getPrevious().
+            // causa va en getPrevious(), sin el SQL si es un error de la base.
             throw new BancardChargeNotSentException(
                 'El cobro no se mandó a Bancard porque no se pudo registrar antes. No se cobró nada.',
                 $shopProcessId,
-                $e,
+                SafeError::withoutData($e),
             );
         }
     }
