@@ -3,6 +3,7 @@
 namespace Softlab180\Bancard\Services;
 
 use GuzzleHttp\Exception\TransferException;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
@@ -10,9 +11,11 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Softlab180\Bancard\Contracts\BancardIdempotencyStore;
 use Softlab180\Bancard\Contracts\Payable;
+use Softlab180\Bancard\Exceptions\BancardChargeNotSentException;
 use Softlab180\Bancard\Exceptions\BancardException;
 use Softlab180\Bancard\Exceptions\BancardUnknownOutcomeException;
 use Softlab180\Bancard\Models\BancardTransaction;
+use Softlab180\Bancard\Support\SafeError;
 
 class BancardVPOSService
 {
@@ -165,13 +168,24 @@ class BancardVPOSService
 
     /**
      * Charge using a saved card token.
+     *
+     * Todo queda registrado ANTES de mandar el cobro (ver recordChargeBeforeSending): el aviso
+     * de Bancard puede llegar antes que su respuesta, y si el proceso muere esperándola tiene
+     * que quedar un número con qué consultar. Si algo no se puede registrar, no se cobra.
+     *
+     * @param  (\Closure(string $shopProcessId): void)|null  $beforeSend  Para que el consumidor
+     *         guarde el número a su manera antes de que salga el cobro. Si lanza, no se cobra.
+     *
+     * @throws BancardChargeNotSentException  no se mandó: no se cobró nada
+     * @throws BancardUnknownOutcomeException  se mandó y no se sabe si se cobró: no reintentar
      */
     public function chargeWithToken(
         Payable $payable,
         string $aliasToken,
         int $numberOfPayments = 1,
         ?string $description = null,
-        ?string $returnUrl = null
+        ?string $returnUrl = null,
+        ?\Closure $beforeSend = null
     ): array {
         $shopProcessId = $this->generateShopProcessId();
         $amount = $this->formatAmount($payable->getPayableAmount());
@@ -220,8 +234,8 @@ class BancardVPOSService
 
         $this->logRequest('charge', $requestData);
 
-        // Si la transacción ya se registró, un error posterior no la vuelve a registrar.
-        $recorded = false;
+        // Fuera del try: si falla, el cobro no salió (no es un resultado desconocido).
+        $this->recordChargeBeforeSending($payable, $shopProcessId, $amount, $currency, $aliasToken, $beforeSend);
 
         try {
             $response = $this->http()
@@ -254,11 +268,16 @@ class BancardVPOSService
                 ? $confirmation['process_id']
                 : null;
 
-            $this->recordTransaction($payable, $shopProcessId, $processId, $amount, $currency, 'charge', $aliasToken);
-            $recorded = true;
+            if ($processId !== null) {
+                $this->recordChargeProcessId($shopProcessId, $processId);
+            }
 
             // Check if 3DS is required
             if ($processId !== null && empty($confirmation['response'])) {
+                // Solo con el desafío pendiente: si ya hay resultado, el aviso pudo haber acreditado
+                // el pago y volver a llamar al consumidor lo podría pisar.
+                $this->notifyPayable($payable, $shopProcessId, $processId, $amount, $currency);
+
                 return [
                     'success' => true,
                     'requires_3ds' => true,
@@ -300,18 +319,14 @@ class BancardVPOSService
             ];
 
         } catch (BancardUnknownOutcomeException $e) {
-            if (! $recorded) {
-                $this->recordUnknownCharge($payable, $shopProcessId, $amount, $currency, $aliasToken, $e->getMessage());
-            }
+            $this->logUnknownCharge($shopProcessId, $e->getMessage());
 
             throw $e;
         } catch (ConnectionException|TransferException $e) {
             // Timeout o conexión cortada: el cobro pudo haberse enviado y hecho. (En Laravel
             // ≤11, un corte a mitad de la respuesta — cURL 56 — llega como RequestException de
             // Guzzle, no como ConnectionException: por eso también TransferException.)
-            if (! $recorded) {
-                $this->recordUnknownCharge($payable, $shopProcessId, $amount, $currency, $aliasToken, $e->getMessage());
-            }
+            $this->logUnknownCharge($shopProcessId, $e->getMessage());
 
             throw new BancardUnknownOutcomeException(
                 'No hubo respuesta de Bancard al cobrar (timeout o conexión cortada): el cobro pudo haberse hecho. '
@@ -325,9 +340,7 @@ class BancardVPOSService
         } catch (\Throwable $e) {
             // Todo lo que hay en este bloque ocurre durante o después de enviar el cobro: si
             // algo falla, no sabemos si se cobró. Dirección segura: desconocido, no "fallo".
-            if (! $recorded) {
-                $this->recordUnknownCharge($payable, $shopProcessId, $amount, $currency, $aliasToken, $e->getMessage());
-            }
+            $this->logUnknownCharge($shopProcessId, $e->getMessage());
 
             throw new BancardUnknownOutcomeException(
                 'Error al procesar el cobro ('.$e->getMessage().'): el cobro pudo haberse hecho. '
@@ -342,19 +355,151 @@ class BancardVPOSService
     }
 
     /**
-     * Charge con resultado DESCONOCIDO: se registra igual (transacción pending + alias en el
-     * idempotency store + storeBancardPayment del Payable). Así el webhook de ese cobro, si
-     * llega, puede validar el token (necesita el alias), y el consumidor tiene el
+     * Deja registrado un cobro ANTES de mandarlo: el alias (el aviso de Bancard viene firmado
+     * con él y no lo trae), la transacción 'pending' y el número en manos del consumidor.
+     *
+     * A diferencia de recordTransaction(), NO es best-effort: si algo falla lanza y el cobro no
+     * sale. Primero lo del paquete y al final lo del consumidor, para no avisarle de un cobro
+     * que ni siquiera se pudo registrar acá.
+     *
+     * @throws BancardChargeNotSentException
+     */
+    protected function recordChargeBeforeSending(
+        Payable $payable,
+        string $shopProcessId,
+        string $amount,
+        string $currency,
+        string $aliasToken,
+        ?\Closure $beforeSend
+    ): void {
+        $persist = (bool) config('bancard.persist_transactions', true);
+
+        $this->warnIfInsideDatabaseTransaction($shopProcessId);
+
+        try {
+            $this->rememberChargeAlias($shopProcessId, $aliasToken);
+
+            if ($persist) {
+                $this->persistTransaction($payable, $shopProcessId, null, $amount, $currency, 'charge', $aliasToken);
+            }
+
+            if ($beforeSend !== null) {
+                $beforeSend($shopProcessId);
+            }
+
+            $payable->storeBancardPayment([
+                'shop_process_id' => $shopProcessId,
+                'process_id' => null,
+                'amount' => $amount,
+                'currency' => $currency,
+            ]);
+        } catch (\Throwable $e) {
+            Log::error('Bancard charge: NO se mandó, no se pudo registrar antes de cobrar', [
+                'shop_process_id' => $shopProcessId,
+                'error' => SafeError::describe($e),
+            ]);
+
+            // Nunca salió: no puede quedar 'pending' como si fuera un cobro en curso.
+            if ($persist) {
+                try {
+                    BancardTransaction::where('shop_process_id', $shopProcessId)
+                        ->update(['status' => 'failed', 'processed_at' => now()]);
+                } catch (\Throwable) {
+                    // La excepción de abajo ya informa el problema de fondo.
+                }
+            }
+
+            // Sin el detalle: hay consumidores que le muestran este mensaje al comprador. La
+            // causa va en getPrevious().
+            throw new BancardChargeNotSentException(
+                'El cobro no se mandó a Bancard porque no se pudo registrar antes. No se cobró nada.',
+                $shopProcessId,
+                $e,
+            );
+        }
+    }
+
+    /**
+     * Guarda el alias con que Bancard firma el aviso del cobro. El store es best-effort por
+     * contrato (no avisa si no pudo), así que se comprueba leyéndolo. En modo 'requery' el aviso
+     * no se valida con el alias: que falle no frena el cobro.
+     */
+    protected function rememberChargeAlias(string $shopProcessId, string $aliasToken): void
+    {
+        $store = app(BancardIdempotencyStore::class);
+
+        if (config('bancard.webhook_verification', 'token') === 'requery') {
+            try {
+                $store->rememberAliasToken($shopProcessId, $aliasToken);
+            } catch (\Throwable $e) {
+                Log::warning('Bancard: no se pudo guardar el alias_token (modo requery: no se usa)', [
+                    'shop_process_id' => $shopProcessId,
+                    'error' => SafeError::describe($e),
+                ]);
+            }
+
+            return;
+        }
+
+        $store->rememberAliasToken($shopProcessId, $aliasToken);
+
+        if ($store->aliasTokenFor($shopProcessId) !== $aliasToken) {
+            throw new \RuntimeException(
+                'no quedó guardado el alias_token con que se valida el aviso de Bancard '
+                .'(¿falta migrar bancard_processed_callbacks?)'
+            );
+        }
+    }
+
+    /**
+     * Dentro de una transacción de base, lo registrado no se ve desde el webhook hasta el commit
+     * y se deshace si el proceso muere: la protección no sirve. Solo avisa (no lanza: las pruebas
+     * de los consumidores corren dentro de una).
+     */
+    protected function warnIfInsideDatabaseTransaction(string $shopProcessId): void
+    {
+        try {
+            $inside = (new BancardTransaction)->getConnection()->transactionLevel() > 0;
+        } catch (\Throwable) {
+            return;
+        }
+
+        if ($inside) {
+            Log::warning('Bancard charge: se está cobrando dentro de una transacción de base de datos; el aviso de Bancard no va a ver el registro hasta el commit', [
+                'shop_process_id' => $shopProcessId,
+            ]);
+        }
+    }
+
+    /**
+     * Bancard respondió un process_id: se completa lo ya registrado, sin tocar el estado (el
+     * aviso pudo haberlo cerrado antes). Best-effort: el cobro ya salió.
+     */
+    protected function recordChargeProcessId(string $shopProcessId, string $processId): void
+    {
+        if (config('bancard.persist_transactions', true)) {
+            try {
+                BancardTransaction::where('shop_process_id', $shopProcessId)->update(['process_id' => $processId]);
+            } catch (\Throwable $e) {
+                Log::warning('Bancard: no se pudo guardar el process_id de la transacción', [
+                    'shop_process_id' => $shopProcessId,
+                    'error' => SafeError::describe($e),
+                ]);
+            }
+        }
+    }
+
+    /**
+     * Charge con resultado DESCONOCIDO. No hay nada que registrar: ya quedó todo guardado antes
+     * de mandarlo, así que el webhook lo valida si llega y el consumidor tiene el
      * shop_process_id para conciliar con getPaymentConfirmation().
      */
-    protected function recordUnknownCharge(Payable $payable, string $shopProcessId, string $amount, string $currency, string $aliasToken, string $reason): void
+    protected function logUnknownCharge(string $shopProcessId, string $reason): void
     {
         Log::error('Bancard charge: resultado DESCONOCIDO', [
             'shop_process_id' => $shopProcessId,
             'reason' => $reason,
         ]);
-
-        $this->recordTransaction($payable, $shopProcessId, null, $amount, $currency, 'charge', $aliasToken);
     }
 
     /*
@@ -699,7 +844,8 @@ class BancardVPOSService
      *                           NO reembolsar a mano: el pago ya se está reversando.
      * - 'rejected'            → Bancard contestó "status": "error" (ver `bancard_key`: p.ej.
      *                           TransactionAlreadyConfirmed = ya cuponado, hay que pedir la
-     *                           anulación manual; PaymentNotFoundError = el cliente no pagó).
+     *                           anulación manual; PaymentNotFoundError = el cliente no pagó,
+     *                           salvo un charge recién enviado, que puede estar en camino).
      * - 'unknown'             → no hubo una respuesta confiable (cuerpo no JSON, sin "status",
      *                           timeout). NO es un rechazo: el pago pudo haberse reversado.
      *                           Trae `http_status` y `raw_body`. Verificar antes de reembolsar.
@@ -939,47 +1085,76 @@ class BancardVPOSService
     */
 
     /**
-     * Registra la operación localmente (idempotencia + conciliación) e invoca el
-     * hook storeBancardPayment() del Payable. Best-effort: nunca bloquea el pago.
+     * Registra un single_buy ya creado en Bancard (idempotencia + conciliación) e invoca el hook
+     * storeBancardPayment() del Payable. Best-effort: nunca bloquea el pago. (El charge se
+     * registra antes de mandarlo y sin best-effort: ver recordChargeBeforeSending.)
      */
-    protected function recordTransaction(Payable $payable, string $shopProcessId, ?string $processId, string $amount, string $currency, string $type, ?string $aliasToken = null): void
+    protected function recordTransaction(Payable $payable, string $shopProcessId, ?string $processId, string $amount, string $currency, string $type): void
     {
-        // Idempotencia: registrar el alias_token del charge SIEMPRE (aun con
-        // persist_transactions=false), para poder validar el token del webhook de charge
-        // sin la tabla de transacciones completa. Best-effort: nunca bloquea el cobro.
-        if ($aliasToken !== null && $aliasToken !== '') {
-            try {
-                app(BancardIdempotencyStore::class)->rememberAliasToken($shopProcessId, $aliasToken);
-            } catch (\Throwable $e) {
-                // ignorado a propósito: el store es best-effort en el camino de cobro
-            }
-        }
-
         if (config('bancard.persist_transactions', true)) {
             try {
-                BancardTransaction::updateOrCreate(
-                    ['shop_process_id' => $shopProcessId],
-                    [
-                        'process_id' => $processId,
-                        'type' => $type,
-                        'status' => 'pending',
-                        'amount' => $amount,
-                        'currency' => $currency,
-                        // Guardado para validar el token del webhook de charge (que se
-                        // firma con el alias_token y no viene en el payload del callback).
-                        'alias_token' => $aliasToken,
-                        'payable_type' => $payable::class,
-                        'payable_id' => (string) $payable->getPayableId(),
-                    ]
-                );
+                $this->persistTransaction($payable, $shopProcessId, $processId, $amount, $currency, $type);
             } catch (\Throwable $e) {
                 Log::warning('Bancard: no se pudo registrar la transacción', [
                     'shop_process_id' => $shopProcessId,
-                    'error' => $e->getMessage(),
+                    'error' => SafeError::describe($e),
                 ]);
             }
         }
 
+        $this->notifyPayable($payable, $shopProcessId, $processId, $amount, $currency);
+    }
+
+    /**
+     * Guarda la operación como 'pending' en bancard_transactions. Lanza si no puede.
+     *
+     * payable_id es una columna uuid en PostgreSQL (y char(36) en MySQL): un id entero o
+     * compuesto puede no entrar. En ese caso se guarda sin el enlace: lo que no se puede perder
+     * es el número y el alias (al consumidor el número le llega por storeBancardPayment).
+     */
+    protected function persistTransaction(Payable $payable, string $shopProcessId, ?string $processId, string $amount, string $currency, string $type, ?string $aliasToken = null): void
+    {
+        $payableId = (string) $payable->getPayableId();
+
+        // Cada intento en su transacción (savepoint si ya hay una): en PostgreSQL un INSERT
+        // fallido aborta la transacción en curso y el segundo intento no podría correr.
+        $save = fn (?string $payableId) => (new BancardTransaction)->getConnection()->transaction(
+            fn () => BancardTransaction::updateOrCreate(
+                ['shop_process_id' => $shopProcessId],
+                [
+                    'process_id' => $processId,
+                    'type' => $type,
+                    'status' => 'pending',
+                    'amount' => $amount,
+                    'currency' => $currency,
+                    // Guardado para validar el token del webhook de charge (que se
+                    // firma con el alias_token y no viene en el payload del callback).
+                    'alias_token' => $aliasToken,
+                    'payable_type' => $payable::class,
+                    'payable_id' => $payableId,
+                ]
+            )
+        );
+
+        try {
+            $save($payableId);
+        } catch (QueryException $e) {
+            $save(null);
+
+            Log::warning('Bancard: la transacción se guardó sin payable_id (el id no entra en la columna)', [
+                'shop_process_id' => $shopProcessId,
+                'payable_type' => $payable::class,
+                'payable_id' => $payableId,
+                'error' => SafeError::describe($e),
+            ]);
+        }
+    }
+
+    /**
+     * Invoca storeBancardPayment() del Payable, best-effort (la operación ya está en Bancard).
+     */
+    protected function notifyPayable(Payable $payable, string $shopProcessId, ?string $processId, string $amount, string $currency): void
+    {
         try {
             $payable->storeBancardPayment([
                 'shop_process_id' => $shopProcessId,

@@ -35,6 +35,12 @@ interface Payable
 
     /**
      * Store the Bancard payment details on the payable.
+     *
+     * Recibe shop_process_id, process_id, amount y currency. En un cobro con tarjeta guardada
+     * se llama ANTES de mandarlo, con process_id null: si lanza, el cobro no se manda. Si
+     * Bancard pide 3DS se llama otra vez, con el mismo shop_process_id y ya con el process_id.
+     * Tiene que actualizar por shop_process_id, no insertar una fila nueva en cada llamada, y no
+     * volver a "pendiente" un pago ya acreditado.
      */
     public function storeBancardPayment(array $paymentData): void;
 

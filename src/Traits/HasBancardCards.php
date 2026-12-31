@@ -180,6 +180,7 @@ trait HasBancardCards
      * @param int $numberOfPayments Number of installments (1 = single payment)
      * @param string|null $description Custom description
      * @param string|null $returnUrl Return URL for 3DS
+     * @param \Closure|null $beforeSend Recibe el shop_process_id antes de mandar el cobro; si lanza, no se cobra
      * @return array
      */
     public function chargeDefaultCard(
@@ -187,7 +188,8 @@ trait HasBancardCards
         int $numberOfPayments = 1,
         ?string $description = null,
         ?string $returnUrl = null,
-        ?BancardTenantContext $tenant = null
+        ?BancardTenantContext $tenant = null,
+        ?\Closure $beforeSend = null
     ): array {
         $card = $this->defaultBancardCard($tenant);
 
@@ -195,7 +197,7 @@ trait HasBancardCards
             throw new \RuntimeException('No hay tarjeta guardada para este usuario.');
         }
 
-        return $this->chargeBancardCard($card, $payable, $numberOfPayments, $description, $returnUrl, $tenant);
+        return $this->chargeBancardCard($card, $payable, $numberOfPayments, $description, $returnUrl, $tenant, $beforeSend);
     }
 
     /**
@@ -207,7 +209,8 @@ trait HasBancardCards
         int $numberOfPayments = 1,
         ?string $description = null,
         ?string $returnUrl = null,
-        ?BancardTenantContext $tenant = null
+        ?BancardTenantContext $tenant = null,
+        ?\Closure $beforeSend = null
     ): array {
         // El alias_token es EFÍMERO (validez de una sola operación, TTL de minutos — doc
         // Bancard). NUNCA se cobra con el alias guardado: se pide uno fresco a Bancard justo
@@ -223,7 +226,8 @@ trait HasBancardCards
             aliasToken: $aliasToken,
             numberOfPayments: $numberOfPayments,
             description: $description,
-            returnUrl: $returnUrl
+            returnUrl: $returnUrl,
+            beforeSend: $beforeSend
         );
     }
 

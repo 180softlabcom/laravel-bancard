@@ -174,7 +174,13 @@ class WebhookController extends Controller
                 throw new ConfirmationUnavailableException((string) ($result['error'] ?? 'Confirmation re-query unavailable'));
             }
 
-            return [(bool) ($result['is_paid'] ?? false), $result['confirmation'] ?? []];
+            // "success" sin resultado no dice si se cobró: despachar PaymentFailed cerraría como
+            // fallido un cobro que puede estar en camino.
+            if (empty($result['confirmation']['response'])) {
+                throw new ConfirmationUnavailableException('Bancard respondió sin el resultado de la operación');
+            }
+
+            return [(bool) ($result['is_paid'] ?? false), $result['confirmation']];
         }
 
         // Modo token: processWebhook valida con la instancia PER-TENANT y normaliza. Le
@@ -284,7 +290,7 @@ class WebhookController extends Controller
         // Compat: charges registrados antes del store guardan el alias en bancard_transactions.
         if (config('bancard.persist_transactions', true)) {
             try {
-                return BancardTransaction::where('shop_process_id', $shopProcessId)->value('alias_token');
+                return BancardTransaction::query()->useWritePdo()->where('shop_process_id', $shopProcessId)->value('alias_token');
             } catch (\Throwable $e) {
                 return null;
             }

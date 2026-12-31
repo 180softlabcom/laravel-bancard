@@ -2,6 +2,7 @@
 
 namespace Softlab180\Bancard\Tests\Unit;
 
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use ReflectionMethod;
 use Softlab180\Bancard\Contracts\Payable;
@@ -11,6 +12,9 @@ use Softlab180\Bancard\Tests\TestCase;
 
 class BancardVPOSServiceTest extends TestCase
 {
+    // El charge se registra antes de mandarse: necesita las tablas del paquete.
+    use RefreshDatabase;
+
     private function service(string $env = 'production'): BancardVPOSService
     {
         return new BancardVPOSService('pub', 'priv', $env);

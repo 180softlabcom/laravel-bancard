@@ -28,7 +28,10 @@ interface BancardIdempotencyStore
     /**
      * Registra, al COBRAR (charge), el alias_token con el que Bancard firmará el token
      * del webhook (no lo manda en el callback). Permite validar el charge en el webhook
-     * sin depender de persist_transactions. Best-effort: nunca bloquea el cobro.
+     * sin depender de persist_transactions. Se llama ANTES de mandar el cobro, y el paquete
+     * comprueba con aliasTokenFor() que quedó guardado: si no quedó, el cobro no se manda
+     * (salvo en modo 'requery', que no usa el alias). La lectura tiene que ver lo recién
+     * escrito (no una réplica atrasada).
      */
     public function rememberAliasToken(string $shopProcessId, string $aliasToken): void;
 
